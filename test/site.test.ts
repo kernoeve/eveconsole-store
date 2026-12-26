@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import app from "../src/index";
 import { base64Decode, sha256Hex, signSync, verifySync } from "../src/crypto";
@@ -914,5 +914,85 @@ describe("listings: a tab each, and offers to sell to the store", () => {
       .toEqual({ ok: false, reason: { key: "tooMany", args: { max: 2_147_483_647 } } });
     // The same need on another listing is that listing's own.
     expect((await placeOrder(env.DB, buyer, { ...listing, id: 15 }, 4131, 3, "", true)).ok).toBe(true);
+  });
+});
+
+describe("how long a sign-in lasts", () => {
+  const DAY = 86_400_000;
+  const inDays = (days: number) => new Date(Date.now() + days * DAY).toISOString();
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  /** EVE's answer about the character, or no answer. Counts the times it is asked. */
+  function eve(answer: { corporation_id: number; alliance_id?: number } | null) {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      answer ? Response.json([{ character_id: buyer.characterId, ...answer }]) : new Response("down", { status: 503 }));
+  }
+
+  async function session(lastSeen: number, expires: number): Promise<string> {
+    await ensureSchema(env.DB);
+    const id = "test-lasting-" + Math.random().toString(36).slice(2);
+    await env.DB.prepare(
+      `INSERT INTO sessions (id, character_id, name, corp_id, alliance_id, csrf, created_at, expires_at, last_seen_at)
+       VALUES (?1, ?2, ?3, ?4, NULL, 'tok', ?5, ?6, ?5)`,
+    ).bind(id, buyer.characterId, buyer.name, buyer.corporationId, inDays(lastSeen), inDays(expires)).run();
+    return id;
+  }
+  const visit = async (id: string) => {
+    const ctx = createExecutionContext();
+    const r = await app.request("/", { headers: { Cookie: `sid=${id}` } }, env, ctx);
+    await waitOnExecutionContext(ctx);
+    return r;
+  };
+  const kept = (id: string) => env.DB.prepare(`SELECT corp_id, alliance_id, expires_at FROM sessions WHERE id = ?1`).bind(id)
+    .first<{ corp_id: number; alliance_id: number | null; expires_at: string }>();
+  const daysLeft = async (id: string) => Math.round((Date.parse((await kept(id))!.expires_at) - Date.now()) / DAY);
+
+  it("starts again with a visit, once a day, and one from before 0.3.1 is kept", async () => {
+    await sync(push({ store: { ...push().store, senderPolicy: "anyone" } }));
+    const asked = eve({ corporation_id: 98000777, alliance_id: 99000777 });
+    const id = await session(-3, 2);                    // of the old 14 days, two are left
+    const r = await visit(id);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("Set-Cookie")).toContain(`sid=${id}; Max-Age=${60 * 86_400}`);
+    expect(await daysLeft(id)).toBe(60);
+    expect(await kept(id)).toMatchObject({ corp_id: 98000777, alliance_id: 99000777 });
+
+    // Later the same day: seen again, and nothing asked.
+    await env.DB.prepare(`UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1`).bind(id, inDays(-0.5)).run();
+    expect((await visit(id)).headers.get("Set-Cookie") ?? "").not.toContain("sid=");
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends for somebody who has left the corporation a list store lets in", async () => {
+    await sync(push());
+    await env.DB.prepare(`DELETE FROM allowed`).run();
+    await env.DB.prepare(`INSERT INTO allowed (kind, id, name) VALUES ('corporation', ?1, 'Theirs')`).bind(buyer.corporationId).run();
+    const stays = await session(-2, 30), leaves = await session(-2, 30);
+    eve({ corporation_id: buyer.corporationId });
+    expect((await visit(stays)).status).toBe(200);
+    vi.restoreAllMocks();
+    eve({ corporation_id: 98000999 });
+    const r = await visit(leaves);
+    expect(r.status).toBe(403);
+    expect(await kept(leaves)).toBeNull();
+    expect((r.headers.get("Set-Cookie") ?? "").split(/,\s*(?=sid=)/).pop()).toMatch(/^sid=;/);     // the last word is that it is gone
+  });
+
+  it("is not renewed while EVE is down, nor asked about on every page", async () => {
+    await sync(push({ store: { ...push().store, senderPolicy: "anyone" } }));
+    const asked = eve(null);
+    const id = await session(-2, 5);
+    expect((await visit(id)).status).toBe(200);
+    expect(await daysLeft(id)).toBe(5);
+    expect(await kept(id)).toMatchObject({ corp_id: buyer.corporationId });
+    await visit(id);
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it("is over after its end", async () => {
+    const asked = eve({ corporation_id: 1 });
+    const id = await session(-61, -1);
+    expect((await visit(id)).headers.get("Set-Cookie")).toMatch(/sid=;/);
+    expect(asked).not.toHaveBeenCalled();
   });
 });

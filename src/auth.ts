@@ -24,7 +24,8 @@ const ESI_AFFILIATION = "https://esi.evetech.net/latest/characters/affiliation/"
 export const USER_AGENT = "eveconsole-store (+https://github.com/kernoeve/eveconsole-store)";
 
 export const SESSION_COOKIE = "sid";
-const SESSION_DAYS   = 14;
+const SESSION_DAYS   = 60;    // without a visit: each day somebody comes by, it starts again
+const AFFILIATION_TIMEOUT_MS = 5000;
 const STATE_MINUTES  = 10;
 const TOUCH_SECONDS  = 180;   // every row written counts against D1's daily allowance
 
@@ -135,16 +136,13 @@ export async function finishLogin(c: Context<AppEnv>): Promise<LoginResult | Log
   if (store && store.info.senderPolicy === "list" && !(await isAllowed(db, store.info, session)))
     return { ok: false, restricted: true, reason: restrictedText(store.info.name, name) };
   const created = now();
-  const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000).toISOString();
   await db.prepare(
     `INSERT INTO sessions (id, character_id, name, corp_id, alliance_id, csrf, created_at, expires_at, last_seen_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)`,
-  ).bind(session.id, characterId, name, session.corporationId, session.allianceId, session.csrf, created, expires).run();
+  ).bind(session.id, characterId, name, session.corporationId, session.allianceId, session.csrf, created, sessionEnd()).run();
   await recordVisit(db, session, null);   // signing in is arriving
 
-  setCookie(c, SESSION_COOKIE, session.id, {
-    httpOnly: true, secure: secure(c), sameSite: "Lax", path: "/", maxAge: SESSION_DAYS * 86_400,
-  });
+  keepCookie(c, session.id);
   return { ok: true, session, next: safeNext(pending.next) };
 }
 
@@ -156,7 +154,32 @@ export async function logout(c: Context<AppEnv>): Promise<void> {
 
 // ── Sessions ──────────────────────────────────────────────────────────────
 
-/** Loads the session behind the cookie, if any, and keeps its last-seen time fresh. */
+const sessionEnd = (): string => new Date(Date.now() + SESSION_DAYS * 86_400_000).toISOString();
+
+function keepCookie(c: Context<AppEnv>, sid: string): void {
+  setCookie(c, SESSION_COOKIE, sid, {
+    httpOnly: true, secure: secure(c), sameSite: "Lax", path: "/", maxAge: SESSION_DAYS * 86_400,
+  });
+}
+
+/**
+ * Starts a session's time again, and reads its character's corporation and alliance again with it.
+ *
+ * ⚠️ The two go together. A list store lets people in by corporation and alliance, so a session
+ * that went on without asking would keep letting in somebody who has left. When EVE does not
+ * answer, nothing is renewed and the next visit asks again.
+ */
+async function renew(c: Context<AppEnv>, session: Session): Promise<void> {
+  const affiliation = await fetchAffiliation(session.characterId);
+  if (!affiliation) return;
+  session.corporationId = affiliation.corporationId;
+  session.allianceId = affiliation.allianceId;
+  await c.env.DB.prepare(`UPDATE sessions SET corp_id = ?2, alliance_id = ?3, expires_at = ?4 WHERE id = ?1`)
+    .bind(session.id, session.corporationId, session.allianceId, sessionEnd()).run();
+  keepCookie(c, session.id);
+}
+
+/** Loads the session behind the cookie, if any, keeps its last-seen time fresh, and renews it once a day. */
 export const sessionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   c.set("session", null);
   const sid = getCookie(c, SESSION_COOKIE);
@@ -164,8 +187,8 @@ export const sessionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
     await ensureSchema(c.env.DB);
     const ts = now();
     const row = await c.env.DB.prepare(
-      `SELECT id, character_id, name, corp_id, alliance_id, csrf, last_seen_at FROM sessions WHERE id = ?1 AND expires_at > ?2`,
-    ).bind(sid, ts).first<{ id: string; character_id: number; name: string; corp_id: number; alliance_id: number | null; csrf: string; last_seen_at: string }>();
+      `SELECT id, character_id, name, corp_id, alliance_id, csrf, last_seen_at, expires_at FROM sessions WHERE id = ?1 AND expires_at > ?2`,
+    ).bind(sid, ts).first<{ id: string; character_id: number; name: string; corp_id: number; alliance_id: number | null; csrf: string; last_seen_at: string; expires_at: string }>();
     if (row) {
       const session: Session = { id: row.id, characterId: row.character_id, name: row.name, corporationId: row.corp_id, allianceId: row.alliance_id, csrf: row.csrf };
       c.set("session", session);
@@ -175,6 +198,9 @@ export const sessionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
         background(c, c.env.DB.prepare(`UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1`).bind(sid, ts).run());
         // Back after a while: one visit, not one per page turned.
         if (away > VISIT_GAP_MINUTES * 60_000) background(c, recordVisit(c.env.DB, session, Math.round(away / 60_000)));
+        // Waited for: who may come in is decided from it. In here, so EVE being down costs a
+        // visitor one wait every few minutes, not one a page.
+        if (Date.parse(row.expires_at) - Date.now() < (SESSION_DAYS - 1) * 86_400_000) await renew(c, session);
       }
     } else {
       deleteCookie(c, SESSION_COOKIE, { path: "/" });
@@ -253,6 +279,7 @@ async function fetchAffiliation(characterId: number): Promise<{ corporationId: n
       method: "POST",
       headers: { "Content-Type": "application/json", "User-Agent": USER_AGENT, "X-Compatibility-Date": "2026-08-01" },
       body: JSON.stringify([characterId]),
+      signal: AbortSignal.timeout(AFFILIATION_TIMEOUT_MS),
     });
     if (!r.ok) return null;
     const rows = await r.json<{ character_id: number; corporation_id: number; alliance_id?: number }[]>();
